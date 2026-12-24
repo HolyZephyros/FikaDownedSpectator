@@ -34,8 +34,10 @@ A quality-of-life client plugin for **Fika** that allows players to spectate the
 ---
 
 ## 📦 Requirements
-* **SPT:** 4.0.13+ / 4.1.x (Single build supports both SPT 4.0.13 and 4.1.x)
-* **Fika:** 2.3.x+ / 2.4.x+
+* **SPT:** 5.0
+* **Fika:** 3.0.0+
+
+SPT 5.0 runs the game on IL2CPP, so this version does not load on SPT 4.x. Use 1.0.1 there.
 
 ---
 
@@ -43,6 +45,17 @@ A quality-of-life client plugin for **Fika** that allows players to spectate the
 1. Download the latest release `.zip` from the Releases page or Forge.
 2. Extract the archive.
 3. Drag and drop the `BepInEx` folder directly into your SPT root directory.
+
+---
+
+## 🔧 Building
+Needs the .NET 10 SDK and an SPT 5.0 install with Fika that has been started once, so that BepInEx has generated `BepInEx\interop`.
+
+```
+dotnet build -c Release -p:TarkovDir="<SPT folder with EscapeFromTarkov.exe>"
+```
+
+Every build packs `FikaDownedSpectator.zip` next to the project file. Add `-p:DeployToGame=true` to also copy the plugin into the SPT folder. Without `TarkovDir`, an `SPT 5` folder two levels up is used.
 
 ---
 

@@ -1,9 +1,12 @@
 using System;
-using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
+using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using BepInEx.Unity.IL2CPP.Configuration;
 using Comfort.Common;
 using EFT;
+using EFT.CameraControl;
 using EFT.UI;
 using Fika.Core.Main.FreeCamera;
 using Fika.Core.Main.Players;
@@ -13,36 +16,23 @@ using UnityEngine.UI;
 
 namespace FikaDownedSpectator
 {
-    [BepInPlugin("com.zephyros.fikadownedspectator", "Fika Downed Spectator", "1.0.1")]
+    // The interop still carries the old, unused DeathFade component in the global namespace.
+    using DeathFade = RenderStackStructure.ImageEffects.DeathFadeStructure.DeathFade;
+
+    [BepInPlugin("com.zephyros.fikadownedspectator", "Fika Downed Spectator", "2.0.0")]
     [BepInDependency("com.fika.core")]
-    public class FikaDownedSpectatorPlugin : BaseUnityPlugin
+    public class FikaDownedSpectatorPlugin : BasePlugin
     {
-        public static FikaDownedSpectatorPlugin Instance { get; private set; }
+        internal static ManualLogSource Logger;
 
-        public ConfigEntry<KeyboardShortcut> ToggleKey;
-        public ConfigEntry<bool> ShowOverlayInfo;
-        public ConfigEntry<string> UIPosition;
-        public ConfigEntry<float> VerticalOffset;
+        internal static ConfigEntry<KeyboardShortcut> ToggleKey;
+        internal static ConfigEntry<bool> ShowOverlayInfo;
+        internal static ConfigEntry<string> UIPosition;
+        internal static ConfigEntry<float> VerticalOffset;
 
-        private bool _isSpectatingWhileDowned = false;
-
-        private MethodInfo _setFirstPersonMethod;
-        private MethodInfo _getPlayerMethod;
-        private FieldInfo _deathFadeField;
-
-        private PlayerPlateUI _cachedPlate;
-
-        // Native Tarkov TextMeshPro UI Elements
-        private GameObject _uiRoot;
-        private RectTransform _uiRect;
-        private RectTransform _textRect;
-        private Image _bgImage;
-        private TextMeshProUGUI _tmpText;
-        private TMP_FontAsset _cachedBenderFont;
-
-        private void Awake()
+        public override void Load()
         {
-            Instance = this;
+            Logger = Log;
 
             ToggleKey = Config.Bind(
                 "Controls",
@@ -72,26 +62,29 @@ namespace FikaDownedSpectator
                 "Fine-tune vertical offset in pixels from the anchor point (negative moves downward)."
             );
 
-            _setFirstPersonMethod = typeof(FreeCameraController).GetMethod(
-                "SetPlayerToFirstPersonMode",
-                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public
-            );
+            AddComponent<DownedSpectator>();
 
-            _deathFadeField = typeof(FreeCameraController).GetField(
-                "_deathFade",
-                BindingFlags.Instance | BindingFlags.NonPublic
-            );
+            Logger.LogInfo("Fika Downed Spectator 2.0.0 loaded!");
+        }
+    }
 
-            PropertyInfo prop = typeof(FreeCameraController).GetProperty(
-                "Player",
-                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public
-            );
-            if (prop != null)
-            {
-                _getPlayerMethod = prop.GetGetMethod(true);
-            }
+    // BepInEx 6 plugins are not MonoBehaviours, so everything that runs per frame lives here.
+    public class DownedSpectator : MonoBehaviour
+    {
+        private bool _isSpectatingWhileDowned = false;
 
-            Logger.LogInfo("Fika Downed Spectator 1.0.1 loaded!");
+        private PlayerPlateUI _cachedPlate;
+
+        // Native Tarkov TextMeshPro UI Elements
+        private GameObject _uiRoot;
+        private RectTransform _uiRect;
+        private RectTransform _textRect;
+        private Image _bgImage;
+        private TextMeshProUGUI _tmpText;
+        private TMP_FontAsset _cachedBenderFont;
+
+        public DownedSpectator(IntPtr pointer) : base(pointer)
+        {
         }
 
         private void Update()
@@ -114,7 +107,7 @@ namespace FikaDownedSpectator
                 return;
             }
 
-            var player = GetLocalPlayer(fcc);
+            var player = GetLocalPlayer();
             if (player == null)
             {
                 HideUI();
@@ -126,7 +119,7 @@ namespace FikaDownedSpectator
             // If player was spectating while downed, but got REVIVED or DIED
             if (_isSpectatingWhileDowned && !isDowned)
             {
-                Logger.LogInfo("Player is no longer downed (revived or dead)! Restoring camera.");
+                FikaDownedSpectatorPlugin.Logger.LogInfo("Player is no longer downed (revived or dead)! Restoring camera.");
                 ExitSpectating(fcc, player);
                 HideUI();
                 return;
@@ -140,7 +133,7 @@ namespace FikaDownedSpectator
             }
 
             // Check if toggle key pressed
-            if (ToggleKey.Value.IsDown())
+            if (FikaDownedSpectatorPlugin.ToggleKey.Value.IsDown())
             {
                 if (_isSpectatingWhileDowned)
                 {
@@ -156,30 +149,22 @@ namespace FikaDownedSpectator
             UpdateUI();
         }
 
-        private FikaPlayer GetLocalPlayer(FreeCameraController fcc)
+        private static FikaPlayer GetLocalPlayer()
         {
-            try
-            {
-                if (_getPlayerMethod != null)
-                {
-                    var p = _getPlayerMethod.Invoke(fcc, null) as FikaPlayer;
-                    if (p != null) return p;
-                }
-            }
-            catch { }
+            return Singleton<GameWorld>.Instance.MainPlayer as FikaPlayer;
+        }
 
-            if (Singleton<GameWorld>.Instantiated && Singleton<GameWorld>.Instance.MainPlayer != null)
-            {
-                return Singleton<GameWorld>.Instance.MainPlayer as FikaPlayer;
-            }
-            return null;
+        // The camera's death fade is a render stack effect on SPT 5.0, no longer a component on the camera.
+        private static DeathFade GetDeathFade()
+        {
+            return CameraManager.Instance?.EffectsController?.TryCast<EmptyEffectController>()?.DeathFade;
         }
 
         private PlayerPlateUI GetPlayerPlate()
         {
             if (_cachedPlate == null)
             {
-                _cachedPlate = UnityEngine.Object.FindObjectOfType<PlayerPlateUI>();
+                _cachedPlate = UnityEngine.Object.FindFirstObjectByType<PlayerPlateUI>();
             }
             return _cachedPlate;
         }
@@ -194,15 +179,7 @@ namespace FikaDownedSpectator
                 fcc.ToggleSpectateCamera();
 
                 // 2. Disable DeathFade effect on the camera
-                if (_deathFadeField != null)
-                {
-                    var df = _deathFadeField.GetValue(fcc) as DeathFade;
-                    if (df != null)
-                    {
-                        df.DisableEffect();
-                        df.enabled = false;
-                    }
-                }
+                GetDeathFade()?.DisableEffect();
 
                 // 3. Hide PlayerPlateUI black background image
                 var plate = GetPlayerPlate();
@@ -217,18 +194,18 @@ namespace FikaDownedSpectator
                     PreloaderUI.Instance.SetBlackImageAlpha(0f);
                 }
 
-                // 5. Restore FOV if clamped (uses FreeCameraController.CameraMain / Camera.main for SPT 4.0.x & 4.1.x compatibility)
+                // 5. Restore FOV if clamped
                 Camera mainCam = fcc.CameraMain != null ? fcc.CameraMain : Camera.main;
                 if (mainCam != null && mainCam.fieldOfView < 40f)
                 {
                     mainCam.fieldOfView = 75f;
                 }
 
-                Logger.LogInfo("Entered Downed Spectator Mode cleanly!");
+                FikaDownedSpectatorPlugin.Logger.LogInfo("Entered Downed Spectator Mode cleanly!");
             }
             catch (Exception ex)
             {
-                Logger.LogError("Error entering spectate mode: " + ex);
+                FikaDownedSpectatorPlugin.Logger.LogError("Error entering spectate mode: " + ex);
                 _isSpectatingWhileDowned = false;
             }
         }
@@ -239,12 +216,8 @@ namespace FikaDownedSpectator
             {
                 _isSpectatingWhileDowned = false;
 
-                // 1. Return to first person
-                if (_setFirstPersonMethod != null)
-                {
-                    _setFirstPersonMethod.Invoke(fcc, new object[] { player });
-                }
-                else
+                // 1. Return to first person. ToggleCamera would enter free cam if Fika's camera is already off.
+                if (fcc.IsScriptActive)
                 {
                     fcc.ToggleCamera();
                 }
@@ -258,15 +231,7 @@ namespace FikaDownedSpectator
                         plate.downedStateBackgroundScreen.gameObject.SetActive(true);
                     }
 
-                    if (_deathFadeField != null)
-                    {
-                        var df = _deathFadeField.GetValue(fcc) as DeathFade;
-                        if (df != null)
-                        {
-                            df.enabled = true;
-                            df.EnableEffect();
-                        }
-                    }
+                    GetDeathFade()?.EnableEffect();
 
                     // Keep PreloaderUI black curtain at 0 alpha so it NEVER blocks our UI!
                     if (PreloaderUI.Instantiated && PreloaderUI.Instance != null)
@@ -278,11 +243,11 @@ namespace FikaDownedSpectator
                 // 3. Immediately refresh UI so prompt is placed on top of black screen
                 UpdateUI();
 
-                Logger.LogInfo("Exited Downed Spectator Mode.");
+                FikaDownedSpectatorPlugin.Logger.LogInfo("Exited Downed Spectator Mode.");
             }
             catch (Exception ex)
             {
-                Logger.LogError("Error exiting spectate mode: " + ex);
+                FikaDownedSpectatorPlugin.Logger.LogError("Error exiting spectate mode: " + ex);
             }
         }
 
@@ -313,7 +278,7 @@ namespace FikaDownedSpectator
                 }
 
                 // 3. Scan loaded TMP_FontAsset objects for Bender
-                TMP_FontAsset[] fonts = Resources.FindObjectsOfTypeAll<TMP_FontAsset>();
+                var fonts = Resources.FindObjectsOfTypeAll<TMP_FontAsset>();
                 if (fonts != null)
                 {
                     foreach (var f in fonts)
@@ -402,11 +367,11 @@ namespace FikaDownedSpectator
                 }
 
                 _uiRoot.SetActive(false);
-                Logger.LogInfo("FikaDownedSpectator native UI initialized successfully!");
+                FikaDownedSpectatorPlugin.Logger.LogInfo("FikaDownedSpectator native UI initialized successfully!");
             }
             catch (Exception ex)
             {
-                Logger.LogError("Failed to initialize native Tarkov UI: " + ex);
+                FikaDownedSpectatorPlugin.Logger.LogError("Failed to initialize native Tarkov UI: " + ex);
                 _uiRoot = null;
             }
         }
@@ -415,8 +380,8 @@ namespace FikaDownedSpectator
         {
             if (_uiRect == null) return;
 
-            string pos = UIPosition.Value != null ? UIPosition.Value.Trim().ToLower() : "top";
-            float offset = VerticalOffset.Value;
+            string pos = FikaDownedSpectatorPlugin.UIPosition.Value != null ? FikaDownedSpectatorPlugin.UIPosition.Value.Trim().ToLower() : "top";
+            float offset = FikaDownedSpectatorPlugin.VerticalOffset.Value;
 
             if (pos == "center")
             {
@@ -443,7 +408,7 @@ namespace FikaDownedSpectator
 
         private void UpdateUI()
         {
-            if (!ShowOverlayInfo.Value)
+            if (!FikaDownedSpectatorPlugin.ShowOverlayInfo.Value)
             {
                 HideUI();
                 return;
@@ -464,7 +429,7 @@ namespace FikaDownedSpectator
                 // Spectating Active Banner
                 text = string.Format(
                     "<color=#38E07B><b>● LIVE SPECTATING</b></color>   <color=#4B5563>|</color>   <color=#E1DFD6>Watching Teammate</color>   <color=#4B5563>|</color>   <color=#E5B358><b>[ {0} ]</b></color> <color=#E1DFD6>Return to Body</color>   <color=#4B5563>|</color>   <color=#9CA3AF>LMB / RMB: Switch</color>",
-                    ToggleKey.Value.MainKey
+                    FikaDownedSpectatorPlugin.ToggleKey.Value.MainKey
                 );
             }
             else
@@ -472,7 +437,7 @@ namespace FikaDownedSpectator
                 // Downed Prompt Banner (Always visible on top of black screen, zero overlap with bottom seconds!)
                 text = string.Format(
                     "<color=#E5B358><b>[ {0} ]</b></color>  <color=#E1DFD6>SPECTATE TEAMMATES</color>",
-                    ToggleKey.Value.MainKey
+                    FikaDownedSpectatorPlugin.ToggleKey.Value.MainKey
                 );
             }
 
@@ -523,7 +488,7 @@ namespace FikaDownedSpectator
 
         private void OnGUI()
         {
-            if (!ShowOverlayInfo.Value) return;
+            if (!FikaDownedSpectatorPlugin.ShowOverlayInfo.Value) return;
 
             // If native UGUI is active and rendering, we do not need IMGUI
             if (_uiRoot != null && _uiRoot.activeSelf) return;
@@ -532,12 +497,12 @@ namespace FikaDownedSpectator
             if (!Singleton<GameWorld>.Instantiated || !Singleton<FreeCameraController>.Instantiated) return;
             var fcc = Singleton<FreeCameraController>.Instance;
             if (fcc == null) return;
-            var player = GetLocalPlayer(fcc);
+            var player = GetLocalPlayer();
             if (player == null || !player.Downed) return;
 
             string text = _isSpectatingWhileDowned
-                ? string.Format("[ LIVE SPECTATING ]  Watching Teammate  |  [{0}] Return to Body  |  LMB/RMB: Switch", ToggleKey.Value.MainKey)
-                : string.Format("[ {0} ]  SPECTATE TEAMMATES", ToggleKey.Value.MainKey);
+                ? string.Format("[ LIVE SPECTATING ]  Watching Teammate  |  [{0}] Return to Body  |  LMB/RMB: Switch", FikaDownedSpectatorPlugin.ToggleKey.Value.MainKey)
+                : string.Format("[ {0} ]  SPECTATE TEAMMATES", FikaDownedSpectatorPlugin.ToggleKey.Value.MainKey);
 
             float width = _isSpectatingWhileDowned ? 720f : 440f;
             float height = 34f;
