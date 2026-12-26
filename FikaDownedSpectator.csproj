@@ -15,7 +15,7 @@
     <AssemblyName>FikaDownedSpectator</AssemblyName>
     <RootNamespace>FikaDownedSpectator</RootNamespace>
     <Description>Fika Downed Spectator Client Mod</Description>
-    <Version>2.0.1</Version>
+    <Version>2.0.2</Version>
     <Authors>Zephyros</Authors>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
@@ -36,6 +36,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Reference Include="$(BepInExCore)\0Harmony.dll" Private="false" />
     <Reference Include="$(BepInExCore)\BepInEx.Core.dll" Private="false" />
     <Reference Include="$(BepInExCore)\BepInEx.Unity.Common.dll" Private="false" />
     <Reference Include="$(BepInExCore)\BepInEx.Unity.IL2CPP.dll" Private="false" />

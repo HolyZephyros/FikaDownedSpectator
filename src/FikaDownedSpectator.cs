@@ -10,20 +10,19 @@ using EFT.CameraControl;
 using EFT.UI;
 using Fika.Core.Main.FreeCamera;
 using Fika.Core.Main.Players;
+using HarmonyLib;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
 namespace FikaDownedSpectator
 {
-    // The interop still carries the old, unused DeathFade component in the global namespace.
-    using DeathFade = RenderStackStructure.ImageEffects.DeathFadeStructure.DeathFade;
-
-    [BepInPlugin("com.zephyros.fikadownedspectator", "Fika Downed Spectator", "2.0.1")]
+    [BepInPlugin("com.zephyros.fikadownedspectator", "Fika Downed Spectator", "2.0.2")]
     [BepInDependency("com.fika.core")]
     public class FikaDownedSpectatorPlugin : BasePlugin
     {
         internal static ManualLogSource Logger;
+        private Harmony _harmony;
 
         internal static ConfigEntry<KeyboardShortcut> ToggleKey;
         internal static ConfigEntry<bool> ShowOverlayInfo;
@@ -64,14 +63,84 @@ namespace FikaDownedSpectator
 
             AddComponent<DownedSpectator>();
 
-            Logger.LogInfo("Fika Downed Spectator 2.0.1 loaded!");
+            _harmony = new Harmony("com.zephyros.fikadownedspectator");
+            FikaRevivePatches.Apply(_harmony);
+
+            Logger.LogInfo("Fika Downed Spectator 2.0.2 loaded!");
+        }
+
+        public override bool Unload()
+        {
+            _harmony?.UnpatchSelf();
+            return base.Unload();
+        }
+    }
+
+    internal static class FikaRevivePatches
+    {
+        public static void Apply(Harmony harmony)
+        {
+            var toggleRevive = AccessTools.Method(typeof(FikaPlayer), nameof(FikaPlayer.ToggleRevive), new[] { typeof(bool), typeof(string) });
+            if (toggleRevive != null)
+            {
+                harmony.Patch(
+                    toggleRevive,
+                    prefix: new HarmonyMethod(typeof(FikaRevivePatches), nameof(ToggleRevivePrefix))
+                );
+            }
+            else
+            {
+                FikaDownedSpectatorPlugin.Logger.LogWarning("Could not find FikaPlayer.ToggleRevive to patch.");
+            }
+
+            var toggleDowned = AccessTools.Method(typeof(FikaPlayer), nameof(FikaPlayer.ToggleDowned), new[] { typeof(bool) });
+            if (toggleDowned != null)
+            {
+                harmony.Patch(
+                    toggleDowned,
+                    prefix: new HarmonyMethod(typeof(FikaRevivePatches), nameof(ToggleDownedPrefix)),
+                    postfix: new HarmonyMethod(typeof(FikaRevivePatches), nameof(ToggleDownedPostfix))
+                );
+            }
+            else
+            {
+                FikaDownedSpectatorPlugin.Logger.LogWarning("Could not find FikaPlayer.ToggleDowned to patch.");
+            }
+        }
+
+        private static void ToggleRevivePrefix(FikaPlayer __instance, bool reviving, string nickname)
+        {
+            if (DownedSpectator.Instance != null)
+            {
+                DownedSpectator.Instance.HandleToggleRevive(__instance, reviving, nickname);
+            }
+        }
+
+        private static void ToggleDownedPrefix(FikaPlayer __instance, bool downed)
+        {
+            if (DownedSpectator.Instance != null)
+            {
+                DownedSpectator.Instance.HandleToggleDownedPrefix(__instance, downed);
+            }
+        }
+
+        private static void ToggleDownedPostfix(FikaPlayer __instance, bool downed)
+        {
+            if (DownedSpectator.Instance != null)
+            {
+                DownedSpectator.Instance.HandleToggleDownedPostfix(__instance, downed);
+            }
         }
     }
 
     // BepInEx 6 plugins are not MonoBehaviours, so everything that runs per frame lives here.
     public class DownedSpectator : MonoBehaviour
     {
+        internal static DownedSpectator Instance { get; private set; }
+
         private bool _isSpectatingWhileDowned = false;
+        private bool _isBeingRevived = false;
+        private bool _usedSpectateWhileDowned = false;
 
         // Native Tarkov TextMeshPro UI Elements
         private GameObject _uiRoot;
@@ -85,14 +154,19 @@ namespace FikaDownedSpectator
         {
         }
 
+        private void Awake()
+        {
+            Instance = this;
+            FikaPlayer.OnPlayerDownedChanged += OnPlayerDownedChanged;
+        }
+
         private void Update()
         {
             if (!Singleton<GameWorld>.Instantiated || !Singleton<FreeCameraController>.Instantiated)
             {
-                if (_isSpectatingWhileDowned)
-                {
-                    _isSpectatingWhileDowned = false;
-                }
+                _isSpectatingWhileDowned = false;
+                _isBeingRevived = false;
+                _usedSpectateWhileDowned = false;
                 HideUI();
                 return;
             }
@@ -115,23 +189,36 @@ namespace FikaDownedSpectator
             if (IsDead(player))
             {
                 _isSpectatingWhileDowned = false;
+                _isBeingRevived = false;
+                _usedSpectateWhileDowned = false;
                 HideUI();
                 return;
             }
 
             bool isDowned = player.Downed;
 
-            // If player was spectating while downed, but got REVIVED
+            // Fallback: if player was spectating while downed and got revived outside hooked paths
             if (_isSpectatingWhileDowned && !isDowned)
             {
-                FikaDownedSpectatorPlugin.Logger.LogInfo("Player was revived! Restoring camera.");
-                ExitSpectating(fcc, player);
+                FikaDownedSpectatorPlugin.Logger.LogInfo("Player was revived (Update fallback)! Restoring camera.");
+                _isBeingRevived = false;
+                ExitSpectating(fcc, player, restoringForRevive: true);
+                player.ForceInteractionsChanged();
                 HideUI();
                 return;
             }
 
-            // If not downed at all, ensure UI is hidden
+            // If not downed at all, ensure UI and revive state are clear
             if (!isDowned)
+            {
+                _isBeingRevived = false;
+                _usedSpectateWhileDowned = false;
+                HideUI();
+                return;
+            }
+
+            // While a teammate is reviving us, stay in first-person body view and hide our banner
+            if (_isBeingRevived)
             {
                 HideUI();
                 return;
@@ -142,7 +229,7 @@ namespace FikaDownedSpectator
             {
                 if (_isSpectatingWhileDowned)
                 {
-                    ExitSpectating(fcc, player);
+                    ExitSpectating(fcc, player, restoringForRevive: false);
                 }
                 else
                 {
@@ -152,6 +239,135 @@ namespace FikaDownedSpectator
 
             // Update on-screen tactical banner every frame while downed
             UpdateUI();
+        }
+
+        internal void HandleToggleRevive(FikaPlayer player, bool reviving, string nickname)
+        {
+            try
+            {
+                if (player == null || !player.IsYourPlayer || IsDead(player))
+                {
+                    return;
+                }
+
+                _isBeingRevived = reviving;
+
+                if (reviving)
+                {
+                    if (_isSpectatingWhileDowned)
+                    {
+                        FikaDownedSpectatorPlugin.Logger.LogInfo("Revive started by " + (string.IsNullOrEmpty(nickname) ? "teammate" : nickname) + "; returning to body.");
+                        var fcc = Singleton<FreeCameraController>.Instantiated ? Singleton<FreeCameraController>.Instance : null;
+                        ExitSpectating(fcc, player, restoringForRevive: false);
+                    }
+                    HideUI();
+                }
+            }
+            catch (Exception ex)
+            {
+                FikaDownedSpectatorPlugin.Logger.LogError("Error handling ToggleRevive: " + ex);
+            }
+        }
+
+        internal void HandleToggleDownedPrefix(FikaPlayer player, bool downed)
+        {
+            try
+            {
+                if (player == null || !player.IsYourPlayer)
+                {
+                    return;
+                }
+
+                if (downed)
+                {
+                    _isBeingRevived = false;
+                    _usedSpectateWhileDowned = false;
+                    return;
+                }
+
+                if (!player.Downed && !_isSpectatingWhileDowned && !_isBeingRevived)
+                {
+                    return;
+                }
+
+                _isBeingRevived = false;
+
+                // Exit spectating BEFORE Fika runs TrySetLastEquippedWeapon(true) and Revive()
+                // so GamePlayerOwner is already enabled and POV is FirstPerson.
+                if (_isSpectatingWhileDowned)
+                {
+                    FikaDownedSpectatorPlugin.Logger.LogInfo("Revive completing while spectating; exiting spectate synchronously before ToggleDowned(false).");
+                    var fcc = Singleton<FreeCameraController>.Instantiated ? Singleton<FreeCameraController>.Instance : null;
+                    ExitSpectating(fcc, player, restoringForRevive: true);
+                }
+                else if (_usedSpectateWhileDowned)
+                {
+                    EnsureFirstPersonCamera(player);
+                }
+
+                HideUI();
+            }
+            catch (Exception ex)
+            {
+                FikaDownedSpectatorPlugin.Logger.LogError("Error in HandleToggleDownedPrefix: " + ex);
+            }
+        }
+
+        internal void HandleToggleDownedPostfix(FikaPlayer player, bool downed)
+        {
+            try
+            {
+                if (player == null || !player.IsYourPlayer || downed)
+                {
+                    return;
+                }
+
+                if (_usedSpectateWhileDowned)
+                {
+                    _usedSpectateWhileDowned = false;
+                    EnsureFirstPersonCamera(player);
+
+                    var effects = GetEffectsController();
+                    effects?.DeathFade?.DisableEffect();
+                    effects?._fastBlur?.Reset();
+
+                    player.ForceInteractionsChanged();
+                    FikaDownedSpectatorPlugin.Logger.LogInfo("Post-revive first-person camera and interactions verified.");
+                }
+
+                HideUI();
+            }
+            catch (Exception ex)
+            {
+                FikaDownedSpectatorPlugin.Logger.LogError("Error in HandleToggleDownedPostfix: " + ex);
+            }
+        }
+
+        private void OnPlayerDownedChanged(FikaPlayer changedPlayer, bool downed)
+        {
+            try
+            {
+                if (changedPlayer == null || !changedPlayer.IsYourPlayer)
+                {
+                    return;
+                }
+
+                if (!downed)
+                {
+                    _isBeingRevived = false;
+                    if (_isSpectatingWhileDowned)
+                    {
+                        FikaDownedSpectatorPlugin.Logger.LogInfo("OnPlayerDownedChanged(false) received while spectating; restoring camera synchronously.");
+                        var fcc = Singleton<FreeCameraController>.Instantiated ? Singleton<FreeCameraController>.Instance : null;
+                        ExitSpectating(fcc, changedPlayer, restoringForRevive: true);
+                    }
+                    HideUI();
+                }
+            }
+            catch (Exception ex)
+            {
+                FikaDownedSpectatorPlugin.Logger.LogError("Error in OnPlayerDownedChanged: " + ex);
+            }
         }
 
         private static FikaPlayer GetLocalPlayer()
@@ -165,10 +381,46 @@ namespace FikaDownedSpectator
             return player.Corpse != null;
         }
 
-        // The camera's death fade is a render stack effect on SPT 5.0, no longer a component on the camera.
-        private static DeathFade GetDeathFade()
+        // The camera's death effects live on EmptyEffectController in SPT 5.0's render stack.
+        private static EmptyEffectController GetEffectsController()
         {
-            return CameraManager.Instance?.EffectsController?.TryCast<EmptyEffectController>()?.DeathFade;
+            return CameraManager.Instance?.EffectsController?.TryCast<EmptyEffectController>();
+        }
+
+        private static void EnsureFirstPersonCamera(FikaPlayer player)
+        {
+            if (player == null)
+            {
+                return;
+            }
+
+            var gamePlayerOwner = player.GetComponentInChildren<GamePlayerOwner>();
+            if (gamePlayerOwner != null && !gamePlayerOwner.enabled)
+            {
+                gamePlayerOwner.enabled = true;
+            }
+
+            var cameraController = player.GetComponent<PlayerCameraController>();
+            if (cameraController != null)
+            {
+                cameraController.ExternalControl = false;
+            }
+
+            player.PointOfView = EPointOfView.FirstPerson;
+            if (player.PlayerBody != null)
+            {
+                player.PlayerBody.PointOfView.Value = EPointOfView.FirstPerson;
+            }
+
+            if (cameraController != null)
+            {
+                cameraController.UpdatePointOfView();
+            }
+
+            if (Singleton<BetterAudio>.Instantiated)
+            {
+                Singleton<BetterAudio>.Instance.TransitToEnvironment(player.Environment);
+            }
         }
 
         private void EnterSpectating(FreeCameraController fcc, FikaPlayer player)
@@ -176,12 +428,15 @@ namespace FikaDownedSpectator
             try
             {
                 _isSpectatingWhileDowned = true;
+                _usedSpectateWhileDowned = true;
 
                 // 1. Toggle Fika's Spectate Camera
                 fcc.ToggleSpectateCamera();
 
-                // 2. Disable DeathFade effect on the camera
-                GetDeathFade()?.DisableEffect();
+                // 2. Disable DeathFade and downed FastBlur effects on the camera
+                var effects = GetEffectsController();
+                effects?.DeathFade?.DisableEffect();
+                effects?._fastBlur?.Reset();
 
                 // 3. Ensure Preloader black image is completely transparent
                 if (PreloaderUI.Instantiated && PreloaderUI.Instance != null)
@@ -205,22 +460,27 @@ namespace FikaDownedSpectator
             }
         }
 
-        private void ExitSpectating(FreeCameraController fcc, FikaPlayer player)
+        private void ExitSpectating(FreeCameraController fcc, FikaPlayer player, bool restoringForRevive = false)
         {
             try
             {
                 _isSpectatingWhileDowned = false;
 
                 // 1. Return to first person. ToggleCamera would enter free cam if Fika's camera is already off.
-                if (fcc.IsScriptActive)
+                if (fcc != null && fcc.IsScriptActive)
                 {
                     fcc.ToggleCamera();
                 }
 
-                // 2. If still downed, re-enable natural black screen effects
-                if (player != null && player.Downed)
+                // 2. Explicitly ensure GamePlayerOwner, ExternalControl, PlayerBody POV, and audio environment are restored.
+                EnsureFirstPersonCamera(player);
+
+                // 3. If still downed (and not completing revive), re-enable natural downed screen effects.
+                var effects = GetEffectsController();
+                if (!restoringForRevive && player != null && player.Downed)
                 {
-                    GetDeathFade()?.EnableEffect();
+                    effects?.DeathFade?.EnableEffect();
+                    effects?._fastBlur?.Die();
 
                     // Keep PreloaderUI black curtain at 0 alpha so it NEVER blocks our UI!
                     if (PreloaderUI.Instantiated && PreloaderUI.Instance != null)
@@ -228,9 +488,21 @@ namespace FikaDownedSpectator
                         PreloaderUI.Instance.SetBlackImageAlpha(0f);
                     }
                 }
+                else
+                {
+                    effects?.DeathFade?.DisableEffect();
+                    effects?._fastBlur?.Reset();
+                }
 
-                // 3. Immediately refresh UI so prompt is placed on top of black screen
-                UpdateUI();
+                // 4. Refresh UI (keep hidden while being revived or after revive)
+                if (restoringForRevive || _isBeingRevived || player == null || !player.Downed)
+                {
+                    HideUI();
+                }
+                else
+                {
+                    UpdateUI();
+                }
 
                 FikaDownedSpectatorPlugin.Logger.LogInfo("Exited Downed Spectator Mode.");
             }
@@ -464,6 +736,12 @@ namespace FikaDownedSpectator
 
         private void OnDestroy()
         {
+            FikaPlayer.OnPlayerDownedChanged -= OnPlayerDownedChanged;
+            if (Instance == this)
+            {
+                Instance = null;
+            }
+
             if (_uiRoot != null)
             {
                 Destroy(_uiRoot);
@@ -478,6 +756,7 @@ namespace FikaDownedSpectator
         private void OnGUI()
         {
             if (!FikaDownedSpectatorPlugin.ShowOverlayInfo.Value) return;
+            if (_isBeingRevived) return;
 
             // If native UGUI is active and rendering, we do not need IMGUI
             if (_uiRoot != null && _uiRoot.activeSelf) return;
