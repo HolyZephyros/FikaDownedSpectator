@@ -73,8 +73,6 @@ namespace FikaDownedSpectator
     {
         private bool _isSpectatingWhileDowned = false;
 
-        private PlayerPlateUI _cachedPlate;
-
         // Native Tarkov TextMeshPro UI Elements
         private GameObject _uiRoot;
         private RectTransform _uiRect;
@@ -95,7 +93,6 @@ namespace FikaDownedSpectator
                 {
                     _isSpectatingWhileDowned = false;
                 }
-                _cachedPlate = null;
                 HideUI();
                 return;
             }
@@ -114,12 +111,20 @@ namespace FikaDownedSpectator
                 return;
             }
 
+            // Fika's death spectating takes over from here, so leave the camera alone
+            if (IsDead(player))
+            {
+                _isSpectatingWhileDowned = false;
+                HideUI();
+                return;
+            }
+
             bool isDowned = player.Downed;
 
-            // If player was spectating while downed, but got REVIVED or DIED
+            // If player was spectating while downed, but got REVIVED
             if (_isSpectatingWhileDowned && !isDowned)
             {
-                FikaDownedSpectatorPlugin.Logger.LogInfo("Player is no longer downed (revived or dead)! Restoring camera.");
+                FikaDownedSpectatorPlugin.Logger.LogInfo("Player was revived! Restoring camera.");
                 ExitSpectating(fcc, player);
                 HideUI();
                 return;
@@ -154,19 +159,16 @@ namespace FikaDownedSpectator
             return Singleton<GameWorld>.Instance.MainPlayer as FikaPlayer;
         }
 
+        // Fika keeps Downed set after bleeding out, but only a dead player has a corpse
+        private static bool IsDead(FikaPlayer player)
+        {
+            return player.Corpse != null;
+        }
+
         // The camera's death fade is a render stack effect on SPT 5.0, no longer a component on the camera.
         private static DeathFade GetDeathFade()
         {
             return CameraManager.Instance?.EffectsController?.TryCast<EmptyEffectController>()?.DeathFade;
-        }
-
-        private PlayerPlateUI GetPlayerPlate()
-        {
-            if (_cachedPlate == null)
-            {
-                _cachedPlate = UnityEngine.Object.FindFirstObjectByType<PlayerPlateUI>();
-            }
-            return _cachedPlate;
         }
 
         private void EnterSpectating(FreeCameraController fcc, FikaPlayer player)
@@ -181,20 +183,13 @@ namespace FikaDownedSpectator
                 // 2. Disable DeathFade effect on the camera
                 GetDeathFade()?.DisableEffect();
 
-                // 3. Hide PlayerPlateUI black background image
-                var plate = GetPlayerPlate();
-                if (plate != null && plate.downedStateBackgroundScreen != null)
-                {
-                    plate.downedStateBackgroundScreen.gameObject.SetActive(false);
-                }
-
-                // 4. Ensure Preloader black image is completely transparent
+                // 3. Ensure Preloader black image is completely transparent
                 if (PreloaderUI.Instantiated && PreloaderUI.Instance != null)
                 {
                     PreloaderUI.Instance.SetBlackImageAlpha(0f);
                 }
 
-                // 5. Restore FOV if clamped
+                // 4. Restore FOV if clamped
                 Camera mainCam = fcc.CameraMain != null ? fcc.CameraMain : Camera.main;
                 if (mainCam != null && mainCam.fieldOfView < 40f)
                 {
@@ -225,12 +220,6 @@ namespace FikaDownedSpectator
                 // 2. If still downed, re-enable natural black screen effects
                 if (player != null && player.Downed)
                 {
-                    var plate = GetPlayerPlate();
-                    if (plate != null && plate.downedStateBackgroundScreen != null)
-                    {
-                        plate.downedStateBackgroundScreen.gameObject.SetActive(true);
-                    }
-
                     GetDeathFade()?.EnableEffect();
 
                     // Keep PreloaderUI black curtain at 0 alpha so it NEVER blocks our UI!
@@ -498,7 +487,7 @@ namespace FikaDownedSpectator
             var fcc = Singleton<FreeCameraController>.Instance;
             if (fcc == null) return;
             var player = GetLocalPlayer();
-            if (player == null || !player.Downed) return;
+            if (player == null || !player.Downed || IsDead(player)) return;
 
             string text = _isSpectatingWhileDowned
                 ? string.Format("[ LIVE SPECTATING ]  Watching Teammate  |  [{0}] Return to Body  |  LMB/RMB: Switch", FikaDownedSpectatorPlugin.ToggleKey.Value.MainKey)
