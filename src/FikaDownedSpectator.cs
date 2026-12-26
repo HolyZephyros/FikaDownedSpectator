@@ -19,7 +19,7 @@ namespace FikaDownedSpectator
     // The interop still carries the old, unused DeathFade component in the global namespace.
     using DeathFade = RenderStackStructure.ImageEffects.DeathFadeStructure.DeathFade;
 
-    [BepInPlugin("com.zephyros.fikadownedspectator", "Fika Downed Spectator", "2.0.0")]
+    [BepInPlugin("com.zephyros.fikadownedspectator", "Fika Downed Spectator", "2.0.1")]
     [BepInDependency("com.fika.core")]
     public class FikaDownedSpectatorPlugin : BasePlugin
     {
@@ -64,7 +64,7 @@ namespace FikaDownedSpectator
 
             AddComponent<DownedSpectator>();
 
-            Logger.LogInfo("Fika Downed Spectator 2.0.0 loaded!");
+            Logger.LogInfo("Fika Downed Spectator 2.0.1 loaded!");
         }
     }
 
